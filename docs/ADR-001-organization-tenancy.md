@@ -8,7 +8,7 @@
 
 目标产品明确选择组织/团队租户：一个客户组织可邀请多位用户，在组织内共享策略、研究/回测资源和套餐额度，并按组织管理成员权限与账单。
 
-对 QuantDinger 当前源码的只读检查发现：有 `qd_users.role` 和大量资源表的 `user_id` 隔离，但没有通用 `tenant_id`、`organization_id`、`workspace_id` 模型。`user_id` 级隔离不能直接满足组织共享与团队权限。现有库中存在大量账户、策略、订单、回测、AI、Agent、市场等表；必须按数据归属分类并逐 API/后台任务迁移，不能只新增组织表或直接把所有 user_id 改成 tenant_id。
+对 QuantDinger 当前源码的只读检查发现：有 `qd_users.role` 和大量资源表的 `user_id` 隔离，但没有通用 `tenant_id`、`organization_id`、`workspace_id` 模型。SQL migration 静态扫描到 107 个唯一表：67 个含直接 `user_id`，0 个含 `tenant_id`；另有 40 个无直接 `user_id`，23 个表定义包含 `user_id DEFAULT 1`，均需逐表审查归属。`user_id` 级隔离不能直接满足组织共享与团队权限。现有库中存在大量账户、策略、订单、回测、AI、Agent、市场等表；必须按数据归属分类并逐 API/后台任务迁移，不能只新增组织表或直接把所有 user_id 改成 tenant_id。静态 inventory 详见 `docs/QUANTDINGER_TENANT_INVENTORY.md`。
 
 ## 决策
 
