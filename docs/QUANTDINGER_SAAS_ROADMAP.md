@@ -31,7 +31,7 @@ PostgreSQL  Redis      Redis-Jobs  Kafka     Celery
 
 | 能力 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| 多租户 | ✅ | user_service + 角色权限（admin/user），数据按 user_id 隔离 |
+| 多用户隔离 | ⚠️ 部分具备 | 有用户账号、角色和大量 user_id 级隔离；源码扫描未发现通用 tenant_id / organization_id / workspace_id 模型。单用户 SaaS 可复用，团队/组织租户和跨用户成员权限仍需开发 |
 | 计费 | ✅ | billing_service：会员套餐、积分、VIP、Stripe + USDT 支付 |
 | 多资产 | ✅ | 币圈（6 交易所）/ 美股 / 港股 / A股 / 外汇 / 期货 |
 | 多券商 | ✅ | Binance / OKX / Bitget / Bybit / Gate / HTX / IBKR / Alpaca / Tiger / Webull |
@@ -50,12 +50,16 @@ PostgreSQL  Redis      Redis-Jobs  Kafka     Celery
 3. 换品牌：`BRAND_APP_NAME` / `BRAND_LOGO_*` / `BRAND_COPYRIGHT` / `BRAND_CONTACT_*`
 4. 验证：登录、回测、模拟盘全流程跑通
 
-### Phase 2：SaaS 化配置（3-5 天）
+### Phase 2：SaaS 化与租户隔离（需先完成差距审计）
 
-1. 计费：配置会员套餐（`billing_service.save_membership_plans`）、Stripe/USDT 支付
-2. 租户：注册/登录流程、角色权限、API Token（agent-tokens）
-3. 限流：`backtest_limits`、功能配额（按套餐限制回测次数/策略数）
-4. 邮件：`email_service`（注册验证、通知）
+1. 邮箱：先配置 SMTP 并验证注册验证码可达；源码默认允许注册，但 SMTP 留空时用户无法完成邮件验证
+2. 租户模型：先明确是「每个注册用户独立账户」还是「组织/团队租户」。源码现有主要是 user_id 级隔离，暂未发现通用 tenant/org/workspace 模型；如需团队空间，先实现 tenant、membership、role、邀请和 tenant-scoped 数据访问
+3. 安全验收：逐条审计 API 的用户/租户数据边界、后台管理员边界、API token scope、速率限制，再开放公网注册
+4. 计费：在测试模式验证套餐、Stripe webhook / USDT 对账、失败/退款/重复通知和额度授予，再开启正式扣费
+5. 配额：把策略数、回测并发/次数、数据与 AI 调用额度和套餐权益绑定，并验证超额行为
+6. 当前默认值：`BILLING_ENABLED=false`、`STRIPE_PAY_ENABLED=false`、`USDT_PAY_ENABLED=false`；不要在未填支付凭据、收款地址和 webhook URL 时直接打开
+
+Phase 2 源码配置审计见 `docs/PHASE2_SAAS_READINESS.md`。
 
 ### Phase 3：差异化功能（1-3 周）
 
