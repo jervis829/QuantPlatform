@@ -4,7 +4,7 @@
 
 ## Scan summary
 
-- Migration directory: `init.sql` plus 42 numbered `.sql` migration files.
+- Migration directory: `init.sql` plus 41 additional `.sql` migration/schema files (42 SQL files total; some additional files are not date-numbered).
 - Unique `CREATE TABLE` names found across those SQL files: **107**.
 - Tables with a direct `user_id` column: **67**.
 - Tables with a direct `tenant_id` column: **0**.

@@ -77,7 +77,7 @@ qd_tenant_audit_events(
 
 ### T0：完整数据与 API 清单（先做）
 
-1. 枚举 `init.sql`、43+ migrations、所有表和动态创建表。
+1. 枚举 `init.sql`、41 个额外 SQL migration/schema 文件、所有表和动态创建表。
 2. 标注每表 `global / user-private / tenant-owned / secret / ledger` 归属，以及数据保留/删除规则。
 3. 将 API 路由、后台 worker、webhook、定时任务映射到表和访问控制；发现无 user ownership 或默认 `user_id=1` 的历史路径。
 4. 建立资源访问图与角色权限矩阵；逐个标出 exchange credentials、orders、positions、fills、agent jobs 的安全策略。

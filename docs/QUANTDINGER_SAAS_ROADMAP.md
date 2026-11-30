@@ -20,7 +20,7 @@
 └──┬──────────┬──────────┬──────────┬──────────┬───────────────┘
    │          │          │          │          │
 PostgreSQL  Redis      Redis-Jobs  Kafka     Celery
-(43 个迁移)  (缓存)     (任务队列)  (事件骨干)  (回测/AI 队列)
+(42 个 SQL 文件)  (缓存)     (任务队列)  (事件骨干)  (回测/AI 队列)
    │
    ├── trading-worker / strategy-dispatcher / strategy-evaluator
    ├── kafka-audit-worker / scheduler-worker
