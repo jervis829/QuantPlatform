@@ -64,7 +64,8 @@ qd_tenant_audit_events(
 
 ### 5. API / worker 安全规则
 
-- API 认证产生 `user_id`；tenant middleware 校验选定 tenant membership 后创建不可由 body/query 覆盖的 `tenant_context`。
+- 当前 `login_required` 只设置 `g.user`、`g.user_id`、`g.user_role`，不设置 tenant context。实现时由 tenant middleware/service 校验选定 tenant membership 后创建不可由 body/query 覆盖的 `tenant_context`；组织角色不得复用平台 `g.user_role`。
+- 源码扫描发现多处 `user_id or 1` / 默认 user 1 路径，特别在 backtest job、exchange credential resolution、execution streams、grid/live trading。租户资源的请求和 worker 路径必须去除隐式 tenant authority：缺少 actor/tenant context 时 fail closed。
 - 数据访问层的租户资源方法必须强制接收 tenant context；禁止没有 tenant scope 的通用读写入口服务用户请求。
 - 跨租户资源 ID 的读/写统一返回不泄露对象存在性的响应，并写安全审计事件。
 - 异步任务消息必须携带 `tenant_id`、actor/service identity、resource ID；worker 执行前重新校验租户状态和资源归属。定时任务、webhook、scheduler、Kafka/Redis/Celery 任务不可依赖请求线程上下文。

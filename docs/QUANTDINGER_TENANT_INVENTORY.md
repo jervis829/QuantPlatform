@@ -45,10 +45,18 @@ These are operational infrastructure data. Tenant-facing APIs should not expose 
 
 The default may support legacy/self-hosted behavior, fixtures, or bootstrap rows. Before making `tenant_id NOT NULL`, inspect live row counts, user IDs, parent/child references, and application code paths; create an explicit, auditable mapping or quarantine uncertain rows. Never map every `user_id=1` row into the first new organization without proving ownership.
 
+## Backend integration points found
+
+- Authentication is centralized in `app/utils/auth.py::login_required`; it sets `g.user`, `g.user_id`, and `g.user_role`. No tenant context is currently attached there or by a separate tenant middleware.
+- `admin_required` checks the platform-level `g.user_role`; organization roles must be separate so membership `admin` cannot become platform admin.
+- Static Python-source grep found **54** occurrences of `user_id or 1` / equivalent fallback patterns across **30** files. Examples occur in quick-trade, exchange credential resolution, backtest job payloads, execution streams, grid runners, and live trading. These defaults are unsafe as implicit tenant authority; async payloads need explicit actor/tenant identity and missing scope must fail closed.
+- Current business code contains many inline SQL queries, so a context object alone is insufficient: repository/service queries and indirect child lookups must actually constrain tenant ownership.
+
 ## Follow-up before any production migration
 
 1. Extend the inventory to DDL generated in Python and runtime SQL, including app routes, Celery/Kafka workers, websocket handlers, webhooks, and scheduled jobs.
 2. For every table, record classification (`platform-global`, `user-private`, `tenant-owned`, `tenant-descendant`, `secret`, `ledger`) plus owner resolution path.
 3. Identify existing foreign keys and add composite tenant consistency constraints where practical (for example, child `(tenant_id, strategy_id)` references parent `(tenant_id, id)`).
-4. Write baseline integration tests with two tenants and assert isolation for direct resources, descendants, exports, token scopes, websocket events, caches, and asynchronous jobs.
-5. Snapshot and quantify live database rows before deciding backfill rules; test migration and rollback on a copy of the Mac deployment database.
+4. Remove/replace implicit `user_id=1` authority on tenant-owned paths; require explicit validated tenant context in request and worker execution.
+5. Write baseline integration tests with two tenants and assert isolation for direct resources, descendants, exports, token scopes, websocket events, caches, and asynchronous jobs.
+6. Snapshot and quantify live database rows before deciding backfill rules; test migration and rollback on a copy of the Mac deployment database.
