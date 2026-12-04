@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   postgres:
     image: postgres:16-alpine
@@ -29,9 +27,12 @@ services:
       retries: 5
 
   api:
+    image: quantplatform-api:local
     build:
       context: .
       dockerfile: Dockerfile.api
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-public.ecr.aws/docker/library/python:3.11-slim}
     restart: unless-stopped
     environment:
       QUANT_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quant}:${POSTGRES_PASSWORD:-quant_secret_change_me}@postgres:5432/${POSTGRES_DB:-quant_platform}
@@ -42,7 +43,7 @@ services:
       QP_ADMIN_API_KEY: ${QP_ADMIN_API_KEY:-admin-dev-token}
       TZ: UTC
     ports:
-      - "8000:8000"
+      - "${QP_API_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,14 +51,17 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
-      interval: 15s
+      interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 5
 
   worker:
+    image: quantplatform-api:local
     build:
       context: .
       dockerfile: Dockerfile.api
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-public.ecr.aws/docker/library/python:3.11-slim}
     restart: unless-stopped
     command: ["python", "-m", "quant_platform.observability.worker_main"]
     environment:
@@ -65,21 +69,40 @@ services:
       QUANT_REDIS_URL: redis://redis:6379/0
       TZ: UTC
     depends_on:
-      postgres:
+      api:
         condition: service_healthy
-      redis:
+
+  seed:
+    image: quantplatform-api:local
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-public.ecr.aws/docker/library/python:3.11-slim}
+    restart: "no"
+    command: ["python", "scripts/seed_delphi_strategies.py"]
+    environment:
+      QUANT_API_BASE_URL: http://api:8000
+      QP_ADMIN_API_KEY: ${QP_ADMIN_API_KEY:-admin-dev-token}
+      TZ: UTC
+    depends_on:
+      api:
         condition: service_healthy
 
   ui:
+    image: quantplatform-ui:local
     build:
       context: ./frontend
       dockerfile: ../Dockerfile.ui
+      args:
+        NODE_BASE_IMAGE: ${NODE_BASE_IMAGE:-public.ecr.aws/docker/library/node:22-alpine}
+        BACKEND_INTERNAL_URL: ${DOCKER_BACKEND_URL:-http://api:8000}
     restart: unless-stopped
     environment:
-      BACKEND_INTERNAL_URL: http://api:8000
+      BACKEND_INTERNAL_URL: ${DOCKER_BACKEND_URL:-http://api:8000}
       TZ: UTC
     ports:
-      - "3000:3000"
+      - "${QP_UI_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy
@@ -91,9 +114,10 @@ services:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prom_data:/prometheus
     ports:
-      - "9090:9090"
+      - "${QP_PROM_PORT:-9090}:9090"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   pg_data:

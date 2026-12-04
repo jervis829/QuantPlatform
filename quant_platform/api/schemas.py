@@ -41,6 +41,207 @@ class NLStrategyGenerateRequest(BaseModel):
     description: str = ""
 
 
+class CommitteeEvolutionRequest(BaseModel):
+    strategy_id: str
+    name: str
+    prompt: str
+    description: str = ""
+    symbol: str = "ETH/USDT:USDT"
+    exchange: str = "binance"
+    max_rounds: int = Field(default=3, ge=1, le=5)
+    target_max_drawdown_pct: str = "0.25"
+    initial_usdt: str = "10000"
+    leverage: str = "2"
+    lookback_bars: int = Field(default=8760, ge=60, le=30000)
+    # Timeframe roles (bars on base interval): T1 trend, T2 signal, T3 entry (optional)
+    trend_lookback: int | None = Field(default=None, ge=20, le=400)
+    entry_refinement: bool | None = None
+    entry_lookback: int | None = Field(default=None, ge=2, le=30)
+
+
+class CommitteeMarketProfile(BaseModel):
+    exchange: str
+    symbol: str
+    interval: str
+    bar_count: int
+    start_price: str
+    end_price: str
+    buy_and_hold_return_pct: float
+    annualized_volatility_pct: float
+    efficiency_ratio: float
+    regime_label: str
+    regime_summary_zh: str
+
+
+class CommitteeDirectorThesis(BaseModel):
+    archetype: str
+    symbol: str
+    exchange: str
+    market_regime: str
+    thesis_title: str
+    thesis_summary: str
+    entry_logic_zh: str
+    exit_logic_zh: str
+    risk_plan_zh: str
+    fast_window: int
+    slow_window: int
+    rsi_window: int = 14
+    rsi_oversold: str = "30"
+    rsi_overbought: str = "70"
+    base_order_qty: str
+
+
+class CommitteeRoundSummary(BaseModel):
+    round_index: int
+    version_id: str
+    version: int
+    run_id: str
+    mutation_tags: list[str] = Field(default_factory=list)
+    coder_summary: str
+    cumulative_return: float
+    annualized_return: float
+    max_drawdown: float
+    sharpe: float
+    sortino: float
+    win_rate: float
+    payoff_ratio: float
+    closed_trade_count: int
+    turnover_rate: float
+    total_fees_usdt: str
+    total_funding_usdt: str
+    composite_score: float
+    critic_verdict: str
+    critic_findings: list[str] = Field(default_factory=list)
+    recommended_mutations: list[str] = Field(default_factory=list)
+
+
+class CommitteeEvolutionResponse(BaseModel):
+    strategy_id: str
+    champion_version: StrategyVersionResponse
+    champion_round: int
+    champion_run_id: str
+    llm_mode: str
+    market_profile: CommitteeMarketProfile
+    director_thesis: CommitteeDirectorThesis
+    rounds: list[CommitteeRoundSummary]
+
+
+class EvolveExistingRequest(BaseModel):
+    base_version_id: str | None = None
+    shadow_run_id: str | None = None
+    prompt: str = ""
+    symbol: str = "ETH/USDT:USDT"
+    exchange: str = "binance"
+    max_rounds: int = Field(default=2, ge=1, le=4)
+    target_max_drawdown_pct: str = "0.25"
+    initial_usdt: str = "10000"
+    leverage: str = "2"
+    lookback_bars: int = Field(default=8760, ge=60, le=30000)
+    trend_lookback: int | None = Field(default=None, ge=20, le=400)
+    entry_refinement: bool | None = None
+    entry_lookback: int | None = Field(default=None, ge=2, le=30)
+
+
+class EvolveExistingResponse(BaseModel):
+    strategy_id: str
+    base_version_id: str
+    champion_version: StrategyVersionResponse
+    champion_round: int
+    champion_run_id: str
+    baseline_won: bool
+    llm_mode: str
+    market_profile: CommitteeMarketProfile
+    director_thesis: CommitteeDirectorThesis
+    rounds: list[CommitteeRoundSummary]
+    shadow_report: dict[str, Any] | None = None
+
+
+class ShadowAnalysisResponse(BaseModel):
+    run_id: str
+    env: str
+    strategy_id: str
+    strategy_version_id: str
+    symbol: str
+    exchange: str
+    status: str
+    started_at_ms: int
+    ended_at_ms: int | None = None
+    observation_days: float = 0.0
+    fill_count: int = 0
+    closed_trade_count: int = 0
+    total_realized_pnl_usdt: str = "0"
+    total_fees_usdt: str = "0"
+    total_funding_usdt: str = "0"
+    fee_drag_ratio: float = 0.0
+    win_rate: float = 0.0
+    profit_factor: float = 0.0
+    expectancy_usdt: float = 0.0
+    avg_win_usdt: float = 0.0
+    avg_loss_usdt: float = 0.0
+    max_drawdown_pct: float = 0.0
+    trades_per_day: float = 0.0
+    avg_holding_hours: float = 0.0
+    open_position_qty: str = "0"
+    diagnosis_tags: list[str] = Field(default_factory=list)
+    diagnosis_summary_zh: str = ""
+    recommended_mutations: list[str] = Field(default_factory=list)
+    closed_trades: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EvolutionCycleConfigRequest(BaseModel):
+    enabled: bool = True
+    interval_days: int = Field(default=3, ge=1, le=30)
+    exchange: str = "binance"
+    symbol: str = "ETH/USDT:USDT"
+    max_rounds: int = Field(default=2, ge=1, le=4)
+    target_max_drawdown_pct: str = "0.25"
+    lookback_bars: int = Field(default=8760, ge=60, le=30000)
+
+
+class EvolutionCycleStatusResponse(BaseModel):
+    strategy_id: str
+    enabled: bool
+    interval_days: int
+    exchange: str
+    symbol: str
+    max_rounds: int
+    target_max_drawdown_pct: str
+    lookback_bars: int
+    last_evolved_ms: int | None = None
+    last_shadow_run_id: str | None = None
+    last_champion_version_id: str | None = None
+    last_status: str
+    last_error: str | None = None
+    next_evolution_due_ms: int | None = None
+    created_ms: int
+    updated_ms: int
+
+
+class RealtimeShadowStartRequest(BaseModel):
+    strategy_id: str
+    version_id: str
+    exchange: str = "binance"
+    symbol: str = "ETH/USDT:USDT"
+    interval: str = "1h"
+    initial_usdt: str = "10000"
+    leverage: str = "2"
+    warmup_bars: int = Field(default=500, ge=0, le=5000)
+
+
+class RealtimeShadowSessionResponse(BaseModel):
+    run_id: str
+    strategy_id: str
+    version_id: str
+    exchange: str
+    symbol: str
+    interval: str
+    status: str
+    bars_processed: int = 0
+    live_bars_received: int = 0
+    started_at_ms: int | None = None
+    error_message: str | None = None
+
+
 class StrategyParamUpdateRequest(BaseModel):
     params: dict[str, Any]
 

@@ -47,6 +47,149 @@ export interface ChartTradeMarker {
   liquidity: string;
 }
 
+export interface CommitteeDirectorThesis {
+  archetype: string;
+  symbol: string;
+  exchange: string;
+  market_regime: string;
+  thesis_title: string;
+  thesis_summary: string;
+  entry_logic_zh: string;
+  exit_logic_zh: string;
+  risk_plan_zh: string;
+  fast_window: number;
+  slow_window: number;
+  rsi_window?: number;
+  rsi_oversold?: string;
+  rsi_overbought?: string;
+  base_order_qty: string;
+}
+
+export interface CommitteeEvolutionRequest {
+  strategy_id: string;
+  name: string;
+  prompt: string;
+  description?: string;
+  symbol?: string;
+  exchange?: string;
+  max_rounds?: number;
+  target_max_drawdown_pct?: string;
+  initial_usdt?: string;
+  leverage?: string;
+  lookback_bars?: number;
+  trend_lookback?: number | null;
+  entry_refinement?: boolean | null;
+  entry_lookback?: number | null;
+}
+
+export interface CommitteeEvolutionResponse {
+  strategy_id: string;
+  champion_version: StrategyVersionResponse;
+  champion_round: number;
+  champion_run_id: string;
+  llm_mode: string;
+  market_profile: CommitteeMarketProfile;
+  director_thesis: CommitteeDirectorThesis;
+  rounds: Array<CommitteeRoundSummary>;
+}
+
+export interface CommitteeMarketProfile {
+  exchange: string;
+  symbol: string;
+  interval: string;
+  bar_count: number;
+  start_price: string;
+  end_price: string;
+  buy_and_hold_return_pct: number;
+  annualized_volatility_pct: number;
+  efficiency_ratio: number;
+  regime_label: string;
+  regime_summary_zh: string;
+}
+
+export interface CommitteeRoundSummary {
+  round_index: number;
+  version_id: string;
+  version: number;
+  run_id: string;
+  mutation_tags?: Array<string>;
+  coder_summary: string;
+  cumulative_return: number;
+  annualized_return: number;
+  max_drawdown: number;
+  sharpe: number;
+  sortino: number;
+  win_rate: number;
+  payoff_ratio: number;
+  closed_trade_count: number;
+  turnover_rate: number;
+  total_fees_usdt: string;
+  total_funding_usdt: string;
+  composite_score: number;
+  critic_verdict: string;
+  critic_findings?: Array<string>;
+  recommended_mutations?: Array<string>;
+}
+
+export interface EvolutionCycleConfigRequest {
+  enabled?: boolean;
+  interval_days?: number;
+  exchange?: string;
+  symbol?: string;
+  max_rounds?: number;
+  target_max_drawdown_pct?: string;
+  lookback_bars?: number;
+}
+
+export interface EvolutionCycleStatusResponse {
+  strategy_id: string;
+  enabled: boolean;
+  interval_days: number;
+  exchange: string;
+  symbol: string;
+  max_rounds: number;
+  target_max_drawdown_pct: string;
+  lookback_bars: number;
+  last_evolved_ms?: number | null;
+  last_shadow_run_id?: string | null;
+  last_champion_version_id?: string | null;
+  last_status: string;
+  last_error?: string | null;
+  next_evolution_due_ms?: number | null;
+  created_ms: number;
+  updated_ms: number;
+}
+
+export interface EvolveExistingRequest {
+  base_version_id?: string | null;
+  shadow_run_id?: string | null;
+  prompt?: string;
+  symbol?: string;
+  exchange?: string;
+  max_rounds?: number;
+  target_max_drawdown_pct?: string;
+  initial_usdt?: string;
+  leverage?: string;
+  lookback_bars?: number;
+  trend_lookback?: number | null;
+  entry_refinement?: boolean | null;
+  entry_lookback?: number | null;
+}
+
+export interface EvolveExistingResponse {
+  strategy_id: string;
+  base_version_id: string;
+  champion_version: StrategyVersionResponse;
+  champion_round: number;
+  champion_run_id: string;
+  baseline_won: boolean;
+  llm_mode: string;
+  market_profile: CommitteeMarketProfile;
+  director_thesis: CommitteeDirectorThesis;
+  rounds: Array<CommitteeRoundSummary>;
+  shadow_report?: Record<string, unknown> | null;
+}
+
 export interface ExchangeConnectionItem {
   exchange: string;
   channel: string;
@@ -265,6 +408,31 @@ export interface RateLimitStatusItem {
   recent_429_count: number;
 }
 
+export interface RealtimeShadowSessionResponse {
+  run_id: string;
+  strategy_id: string;
+  version_id: string;
+  exchange: string;
+  symbol: string;
+  interval: string;
+  status: string;
+  bars_processed?: number;
+  live_bars_received?: number;
+  started_at_ms?: number | null;
+  error_message?: string | null;
+}
+
+export interface RealtimeShadowStartRequest {
+  strategy_id: string;
+  version_id: string;
+  exchange?: string;
+  symbol?: string;
+  interval?: string;
+  initial_usdt?: string;
+  leverage?: string;
+  warmup_bars?: number;
+}
+
 export interface ReconciliationDetailResponse {
   report_id: string;
   tier: string;
@@ -433,6 +601,38 @@ export interface SensitivityResponse {
   cells: Array<SensitivityCellItem>;
 }
 
+export interface ShadowAnalysisResponse {
+  run_id: string;
+  env: string;
+  strategy_id: string;
+  strategy_version_id: string;
+  symbol: string;
+  exchange: string;
+  status: string;
+  started_at_ms: number;
+  ended_at_ms?: number | null;
+  observation_days?: number;
+  fill_count?: number;
+  closed_trade_count?: number;
+  total_realized_pnl_usdt?: string;
+  total_fees_usdt?: string;
+  total_funding_usdt?: string;
+  fee_drag_ratio?: number;
+  win_rate?: number;
+  profit_factor?: number;
+  expectancy_usdt?: number;
+  avg_win_usdt?: number;
+  avg_loss_usdt?: number;
+  max_drawdown_pct?: number;
+  trades_per_day?: number;
+  avg_holding_hours?: number;
+  open_position_qty?: string;
+  diagnosis_tags?: Array<string>;
+  diagnosis_summary_zh?: string;
+  recommended_mutations?: Array<string>;
+  closed_trades?: Array<Record<string, unknown>>;
+}
+
 export interface StrategyApprovalRequest {
   note?: string;
 }
@@ -593,6 +793,10 @@ export type ApiEndpointPath =
   | "/api/v1/runs/backtest/{run_id}/walk-forward"
   | "/api/v1/runs/launch"
   | "/api/v1/runs/preflight"
+  | "/api/v1/runs/shadow/realtime/active"
+  | "/api/v1/runs/shadow/realtime/start"
+  | "/api/v1/runs/shadow/realtime/{run_id}/stop"
+  | "/api/v1/runs/shadow/{run_id}/analysis"
   | "/api/v1/runs/{env}/{run_id}/cancel"
   | "/api/v1/runs/{env}/{run_id}/chart-data"
   | "/api/v1/runs/{env}/{run_id}/report"
@@ -600,11 +804,14 @@ export type ApiEndpointPath =
   | "/api/v1/search"
   | "/api/v1/specs"
   | "/api/v1/strategies"
+  | "/api/v1/strategies/evolve-committee"
   | "/api/v1/strategies/generate-nl"
   | "/api/v1/strategies/upload"
   | "/api/v1/strategies/versions/{version_id}/approve"
   | "/api/v1/strategies/versions/{version_id}/reject"
   | "/api/v1/strategies/{strategy_id}"
+  | "/api/v1/strategies/{strategy_id}/evolution-cycle"
+  | "/api/v1/strategies/{strategy_id}/evolve"
   | "/api/v1/strategies/{strategy_id}/params"
   | "/api/v1/system/diagnostics"
   | "/api/v1/system/maintenance"

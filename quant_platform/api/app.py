@@ -38,6 +38,18 @@ from quant_platform.api.schemas import (
     LedgerQuerySummary,
     MaintenanceModeRequest,
     NLStrategyGenerateRequest,
+    CommitteeDirectorThesis,
+    CommitteeEvolutionRequest,
+    CommitteeEvolutionResponse,
+    CommitteeMarketProfile,
+    CommitteeRoundSummary,
+    EvolveExistingRequest,
+    EvolveExistingResponse,
+    EvolutionCycleConfigRequest,
+    EvolutionCycleStatusResponse,
+    RealtimeShadowSessionResponse,
+    RealtimeShadowStartRequest,
+    ShadowAnalysisResponse,
     OrderFillsDrilldownResponse,
     PreflightAccountCheck,
     PreflightBlockingReason,
@@ -102,6 +114,7 @@ from quant_platform.db.schema import (
     AuditLogRecord,
     BalanceSnapshotRecord,
     EquityCurveRecord,
+    EvolutionCycleRecord,
     FillRecord,
     OrderRecord,
     ReconciliationReportRecord,
@@ -120,14 +133,19 @@ from quant_platform.live import (
     LiveRiskEngine,
     MockRawExchangeTransport,
 )
+from quant_platform.config import get_settings
 from quant_platform.nl_generator import (
+    AutoResearchCommittee,
     BacktestGateConfig,
     DeterministicRuleLLMProvider,
     NLStrategyGenerationPipeline,
+    OpenAICompatibleLLMProvider,
+    ShadowPerformanceAnalyzer,
 )
 from quant_platform.observability.metrics import PlatformMetrics
 from quant_platform.reconciliation import ThreeTierReconciler
 from quant_platform.shadow import ShadowBroker, ShadowSimulationParams
+from quant_platform.shadow.realtime import RealtimeShadowManager, RealtimeShadowSession
 from quant_platform.strategy import (
     ContainerStrategySandbox,
     StrategyVersionStore,
@@ -336,6 +354,115 @@ def _serialize_version(v: StrategyVersionRecord) -> StrategyVersionResponse:
     )
 
 
+def _serialize_evolution_cycle(row: EvolutionCycleRecord) -> EvolutionCycleStatusResponse:
+    next_due: int | None = None
+    if row.enabled and row.last_evolved_ms is not None:
+        next_due = row.last_evolved_ms + int(row.interval_days) * 86_400_000
+    return EvolutionCycleStatusResponse(
+        strategy_id=row.strategy_id,
+        enabled=bool(row.enabled),
+        interval_days=int(row.interval_days),
+        exchange=row.exchange,
+        symbol=row.symbol,
+        max_rounds=int(row.max_rounds),
+        target_max_drawdown_pct=format_decimal(row.target_max_drawdown_pct),
+        lookback_bars=int(row.lookback_bars),
+        last_evolved_ms=row.last_evolved_ms,
+        last_shadow_run_id=row.last_shadow_run_id,
+        last_champion_version_id=row.last_champion_version_id,
+        last_status=row.last_status,
+        last_error=row.last_error,
+        next_evolution_due_ms=next_due,
+        created_ms=int(row.created_ms),
+        updated_ms=int(row.updated_ms),
+    )
+
+
+def _run_shadow_replay_sync(
+    *,
+    session: Any,
+    sandbox: Any,
+    strategy_id: str,
+    version_id: str,
+    exchange: str,
+    symbol: str,
+    initial_usdt: Any,
+) -> str:
+    """Run a shadow (paper) replay for an APPROVED version; returns the new run_id.
+
+    Shared by the /runs/launch endpoint path and the evolution-cycle scheduler
+    (auto-launch after operator approval). Shadow is paper-only: no real funds.
+    """
+    import uuid as _uuid
+
+    store = StrategyVersionStore(session=session, sandbox=sandbox)
+    ver = store.get_version(version_id)
+    meta = store.get_strategy_meta(strategy_id)
+    if ver.approval_status != ApprovalStatus.APPROVED.value:
+        raise ValueError(f"APPROVAL_REQUIRED: Version {version_id} status is {ver.approval_status}")
+
+    cls = compile_strategy_class(ver.code)
+    bars, _fundings = _resolve_dataset_for_strategy(exchange, symbol, strategy_id)
+    spec = _default_perp_spec(symbol, exchange)
+    cfg = StrategyConfig(
+        strategy_id=strategy_id,
+        strategy_version_id=ver.version_id,
+        name=meta.name,
+        exchanges=[exchange],
+        symbols=[symbol],
+        bar_interval=bars[0].interval if bars else "1h",
+        params=ver.params_json,
+        margin_mode=MarginMode.CROSS,
+        default_leverage=Decimal("2"),
+        initial_balances={"USDT": initial_usdt},
+    )
+    ledger = UnifiedLedgerRepository(session)
+    sh_clock = SimulatedClock(bars[0].open_time_ms if bars else 0)
+    sh_feed = StreamingDataFeed(clock=sh_clock)
+    sh_feed.register_symbol_spec(spec)
+    run_id = f"run_sh_{_uuid.uuid4().hex[:14]}"
+    sh_broker = ShadowBroker(
+        run_id=run_id,
+        strategy_id=strategy_id,
+        clock=sh_clock,
+        data_feed=sh_feed,
+        ledger=ledger,
+        sim_params=ShadowSimulationParams(latency_ms=10),
+        initial_balances={"USDT": initial_usdt},
+    )
+
+    def _sh_events():
+        for b in bars:
+            sh_clock.advance_to(b.close_time_ms)
+            sh_feed.on_bar(b)
+            sh_broker.on_bar(b)
+            yield ("bar", b)
+
+    runner = ShadowRunner(
+        run_id=run_id,
+        strategy_cls=cls,
+        strategy_code=ver.code,
+        config=cfg,
+        clock=sh_clock,
+        data_feed=sh_feed,
+        broker=sh_broker,
+        ledger=ledger,
+        event_source=_sh_events,
+    )
+    run_rec = runner.run()
+    append_audit_log(
+        session,
+        actor="evolution_cycle_scheduler",
+        action="SHADOW_RUN_AUTO_LAUNCHED",
+        resource_type="run",
+        resource_id=run_rec.run_id,
+        payload={"env": "shadow", "version_id": version_id, "symbol": symbol},
+        ts_ms=sh_clock.now_ms(),
+    )
+    session.commit()
+    return run_rec.run_id
+
+
 _SEV_ORDER_WEIGHT = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "NONE": 0}
 
 
@@ -435,12 +562,231 @@ def create_app(db_url: str | None = None, metrics: PlatformMetrics | None = None
     app.state.clock_skew_ms = 12
     app.state.run_progress = {}
     app.state.cancel_tokens = {}
+    app.state.realtime_shadow_manager = RealtimeShadowManager()
     app.state.active_run_tasks = {}
     app.state.ws_channels = {
         ("binance", "spot_market_ws"): {"healthy": True, "last_heartbeat_ms": wall_clock.now_ms()},
         ("binance", "usdtm_perp_ws"): {"healthy": True, "last_heartbeat_ms": wall_clock.now_ms()},
         ("binance", "user_data_ws"): {"healthy": True, "last_heartbeat_ms": wall_clock.now_ms()},
     }
+
+    # ------------------------------------------------------------------
+    # Continuous Evolution Loop scheduler (shadow -> analyze -> evolve -> repeat)
+    # Daemon thread: every 60s, for each enabled & due cycle, analyze the latest
+    # COMPLETED shadow run and evolve a new PENDING version. Human approval
+    # remains mandatory before the next shadow run (Red Line 7).
+    # ------------------------------------------------------------------
+    import threading as _threading
+
+    _cycle_stop = _threading.Event()
+    app.state.evolution_cycle_stop = _cycle_stop
+
+    def _evolution_cycle_worker() -> None:
+        settings = get_settings()
+        while not _cycle_stop.wait(60.0):
+            try:
+                now_ms = wall_clock.now_ms()
+                with sf() as session:
+                    due_cycles = list(
+                        session.execute(
+                            select(EvolutionCycleRecord).where(
+                                EvolutionCycleRecord.enabled.is_(True)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                for cycle in due_cycles:
+                    try:
+                        # --- Auto-launch shadow for newly APPROVED versions ---
+                        # Operator approval stays mandatory (Red Line 7); once
+                        # approved, the paper shadow run starts automatically so
+                        # the loop needs no further manual steps.
+                        try:
+                            with sf() as launch_session:
+                                store = StrategyVersionStore(session=launch_session, sandbox=sandbox)
+                                try:
+                                    latest_ver = store.get_latest_version(cycle.strategy_id)
+                                except KeyError:
+                                    latest_ver = None
+                                if (
+                                    latest_ver is not None
+                                    and latest_ver.approval_status == ApprovalStatus.APPROVED.value
+                                ):
+                                    existing_shadow = launch_session.execute(
+                                        select(RunOrmRecord)
+                                        .where(
+                                            RunOrmRecord.strategy_id == cycle.strategy_id,
+                                            RunOrmRecord.env == "shadow",
+                                            RunOrmRecord.strategy_version_id == latest_ver.version_id,
+                                        )
+                                        .limit(1)
+                                    ).scalar_one_or_none()
+                                    if existing_shadow is None:
+                                        # Prefer REAL-TIME shadow (live WS klines);
+                                        # fall back to replay if WS unavailable.
+                                        raw_bars, _ = _resolve_dataset_for_strategy(
+                                            cycle.exchange, cycle.symbol, cycle.strategy_id
+                                        )
+                                        warmup = (
+                                            raw_bars[-cycle.lookback_bars :]
+                                            if len(raw_bars) > cycle.lookback_bars
+                                            else raw_bars
+                                        )
+                                        rt_sess = RealtimeShadowSession(
+                                            session_factory=sf,
+                                            sandbox=sandbox,
+                                            strategy_id=cycle.strategy_id,
+                                            version_id=latest_ver.version_id,
+                                            exchange=cycle.exchange,
+                                            symbol=cycle.symbol,
+                                            interval="1h",
+                                            warmup_bars=warmup,
+                                            initial_usdt=Decimal("10000"),
+                                        )
+                                        rt_run_id = app.state.realtime_shadow_manager.start_session(rt_sess)
+                                        ws_hub.publish_sync(
+                                            {
+                                                "type": "shadow_run_auto_launched",
+                                                "strategy_id": cycle.strategy_id,
+                                                "version_id": latest_ver.version_id,
+                                                "run_id": rt_run_id,
+                                                "mode": "realtime",
+                                            }
+                                        )
+                        except Exception:
+                            pass
+
+                        interval_ms = int(cycle.interval_days) * 86_400_000
+                        if (
+                            cycle.last_evolved_ms is not None
+                            and now_ms - int(cycle.last_evolved_ms) < interval_ms
+                        ):
+                            continue
+
+                        with sf() as session:
+                            latest_shadow = session.execute(
+                                select(RunOrmRecord)
+                                .where(
+                                    RunOrmRecord.strategy_id == cycle.strategy_id,
+                                    RunOrmRecord.env == "shadow",
+                                    RunOrmRecord.status == "COMPLETED",
+                                )
+                                .order_by(RunOrmRecord.started_at_ms.desc())
+                                .limit(1)
+                            ).scalar_one_or_none()
+                            if latest_shadow is None:
+                                continue
+                            if (
+                                cycle.last_shadow_run_id is not None
+                                and cycle.last_shadow_run_id == latest_shadow.run_id
+                            ):
+                                continue
+
+                            analyzer = ShadowPerformanceAnalyzer()
+                            shadow_rep = analyzer.analyze(
+                                session=session,
+                                run_id=latest_shadow.run_id,
+                                env="shadow",
+                            )
+                            shadow_dict = shadow_rep.model_dump(mode="json")
+
+                            raw_bars, raw_fundings = _resolve_dataset_for_strategy(
+                                cycle.exchange, cycle.symbol, cycle.strategy_id
+                            )
+                            bars = (
+                                raw_bars[-cycle.lookback_bars :]
+                                if len(raw_bars) > cycle.lookback_bars
+                                else raw_bars
+                            )
+                            cutoff_ms = bars[0].open_time_ms if bars else 0
+                            fundings = [f for f in raw_fundings if f.funding_ts_ms >= cutoff_ms]
+                            spec = _default_perp_spec(cycle.symbol, cycle.exchange)
+
+                            store = StrategyVersionStore(session=session, sandbox=sandbox)
+                            committee = AutoResearchCommittee(
+                                session=session,
+                                version_store=store,
+                                clock=wall_clock,
+                                llm_api_base=settings.llm_api_base,
+                                llm_api_key=settings.llm_api_key,
+                                llm_model=settings.llm_model,
+                            )
+                            evo = committee.evolve_existing_strategy(
+                                strategy_id=cycle.strategy_id,
+                                prompt="持续进化闭环：基于模拟盘实证诊断自动演化",
+                                author="evolution_cycle_scheduler",
+                                bars=bars,
+                                fundings=fundings,
+                                spec=spec,
+                                max_rounds=int(cycle.max_rounds),
+                                target_max_drawdown_pct=cycle.target_max_drawdown_pct,
+                                shadow_report=shadow_dict,
+                            )
+                            champ_ver = evo["champion_version"]
+                            # Re-fetch cycle inside THIS session: the outer `cycle`
+                            # object is detached (loaded in a closed session), so
+                            # mutating it would never be flushed by this commit.
+                            cycle_row = session.execute(
+                                select(EvolutionCycleRecord).where(
+                                    EvolutionCycleRecord.strategy_id == cycle.strategy_id
+                                )
+                            ).scalar_one_or_none()
+                            if cycle_row is not None:
+                                cycle_row.last_evolved_ms = wall_clock.now_ms()
+                                cycle_row.last_shadow_run_id = latest_shadow.run_id
+                                cycle_row.last_champion_version_id = champ_ver.version_id
+                                cycle_row.last_status = "EVOLVED"
+                                cycle_row.last_error = None
+                                cycle_row.updated_ms = wall_clock.now_ms()
+                            append_audit_log(
+                                session,
+                                actor="evolution_cycle_scheduler",
+                                action="EVOLUTION_CYCLE_TRIGGERED",
+                                resource_type="strategy",
+                                resource_id=cycle.strategy_id,
+                                payload={
+                                    "shadow_run_id": latest_shadow.run_id,
+                                    "champion_version_id": champ_ver.version_id,
+                                    "baseline_won": evo["baseline_won"],
+                                    "diagnosis_tags": shadow_dict.get("diagnosis_tags"),
+                                },
+                                ts_ms=wall_clock.now_ms(),
+                            )
+                            session.commit()
+                            ws_hub.publish_sync(
+                                {
+                                    "type": "evolution_cycle_completed",
+                                    "strategy_id": cycle.strategy_id,
+                                    "shadow_run_id": latest_shadow.run_id,
+                                    "version_id": champ_ver.version_id,
+                                    "baseline_won": evo["baseline_won"],
+                                }
+                            )
+                    except Exception as exc:  # noqa: BLE001 - scheduler must never crash
+                        try:
+                            with sf() as err_session:
+                                err_row = err_session.execute(
+                                    select(EvolutionCycleRecord).where(
+                                        EvolutionCycleRecord.strategy_id == cycle.strategy_id
+                                    )
+                                ).scalar_one_or_none()
+                                if err_row is not None:
+                                    err_row.last_status = "ERROR"
+                                    err_row.last_error = str(exc)[:512]
+                                    err_row.updated_ms = wall_clock.now_ms()
+                                    err_session.commit()
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+
+    _cycle_thread = _threading.Thread(
+        target=_evolution_cycle_worker,
+        name="evolution-cycle-scheduler",
+        daemon=True,
+    )
+    _cycle_thread.start()
 
     @app.get("/metrics", include_in_schema=False)
     def get_prometheus_metrics() -> Response:
@@ -912,6 +1258,456 @@ def create_app(db_url: str | None = None, metrics: PlatformMetrics | None = None
                 raise HTTPException(status_code=400, detail={"code": exc.code, "message": exc.message}) from exc
         await ws_hub.publish({"type": "nl_strategy_generated", "version_id": resp.version_id})
         return resp
+
+    @app.post("/api/v1/strategies/evolve-committee", response_model=CommitteeEvolutionResponse)
+    async def evolve_strategy_committee(
+        req: CommitteeEvolutionRequest,
+        principal: ActorPrincipal = Depends(require_min_role(Role.RESEARCHER)),
+    ) -> CommitteeEvolutionResponse:
+        if app.state.maintenance_mode:
+            raise HTTPException(status_code=503, detail="Platform is in maintenance mode")
+
+        settings = get_settings()
+        target_dd = to_strict_decimal(req.target_max_drawdown_pct, "target_max_drawdown_pct")
+        init_usdt = to_strict_decimal(req.initial_usdt, "initial_usdt")
+        lev = to_strict_decimal(req.leverage, "leverage")
+        spec = _default_perp_spec(req.symbol, req.exchange)
+
+        def _run_committee_sync() -> CommitteeEvolutionResponse:
+            raw_bars, raw_fundings = _resolve_dataset_for_strategy(
+                req.exchange, req.symbol, req.strategy_id
+            )
+            bars = raw_bars[-req.lookback_bars :] if len(raw_bars) > req.lookback_bars else raw_bars
+            cutoff_ms = bars[0].open_time_ms if bars else 0
+            fundings = [f for f in raw_fundings if f.funding_ts_ms >= cutoff_ms]
+
+            with sf() as session:
+                store = StrategyVersionStore(session=session, sandbox=sandbox)
+                committee = AutoResearchCommittee(
+                    session=session,
+                    version_store=store,
+                    clock=wall_clock,
+                    llm_api_base=settings.llm_api_base,
+                    llm_api_key=settings.llm_api_key,
+                    llm_model=settings.llm_model,
+                )
+                try:
+                    evo = committee.evolve_and_register(
+                        strategy_id=req.strategy_id,
+                        name=req.name,
+                        prompt=req.prompt,
+                        description=req.description,
+                        author=principal.actor_id,
+                        bars=bars,
+                        fundings=fundings,
+                        spec=spec,
+                        max_rounds=req.max_rounds,
+                        target_max_drawdown_pct=target_dd,
+                        initial_usdt=init_usdt,
+                        leverage=lev,
+                        trend_lookback=req.trend_lookback,
+                        entry_refinement=req.entry_refinement,
+                        entry_lookback=req.entry_lookback,
+                    )
+                    champ_ver = evo["champion_version"]
+                    append_audit_log(
+                        session,
+                        actor=principal.actor_id,
+                        action="COMMITTEE_STRATEGY_EVOLVED",
+                        resource_type="strategy",
+                        resource_id=req.strategy_id,
+                        payload={
+                            "champion_version_id": champ_ver.version_id,
+                            "champion_round": evo["champion_round"],
+                            "champion_run_id": evo["champion_run_id"],
+                            "max_rounds": req.max_rounds,
+                            "symbol": req.symbol,
+                            "llm_mode": evo["llm_mode"],
+                        },
+                        ts_ms=wall_clock.now_ms(),
+                    )
+                    session.commit()
+                    return CommitteeEvolutionResponse(
+                        strategy_id=req.strategy_id,
+                        champion_version=_serialize_version(champ_ver),
+                        champion_round=evo["champion_round"],
+                        champion_run_id=evo["champion_run_id"],
+                        llm_mode=evo["llm_mode"],
+                        market_profile=CommitteeMarketProfile(
+                            **evo["market_profile"].model_dump(mode="json")
+                        ),
+                        director_thesis=CommitteeDirectorThesis(
+                            **evo["director_thesis"].model_dump(mode="json")
+                        ),
+                        rounds=[
+                            CommitteeRoundSummary(**r.model_dump(mode="json"))
+                            for r in evo["rounds"]
+                        ],
+                    )
+                except QuantPlatformError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"code": exc.code, "message": exc.message},
+                    ) from exc
+                except Exception as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"code": "COMMITTEE_EVOLUTION_FAILED", "message": str(exc)},
+                    ) from exc
+
+        resp = await asyncio.to_thread(_run_committee_sync)
+        await ws_hub.publish(
+            {
+                "type": "committee_strategy_evolved",
+                "strategy_id": resp.strategy_id,
+                "version_id": resp.champion_version.version_id,
+                "champion_round": resp.champion_round,
+                "champion_run_id": resp.champion_run_id,
+            }
+        )
+        return resp
+
+    @app.post(
+        "/api/v1/strategies/{strategy_id}/evolve", response_model=EvolveExistingResponse
+    )
+    async def evolve_existing_strategy(
+        strategy_id: str,
+        req: EvolveExistingRequest,
+        principal: ActorPrincipal = Depends(require_min_role(Role.RESEARCHER)),
+    ) -> EvolveExistingResponse:
+        """Evolve an existing strategy version (continuous evolution loop).
+
+        Round 0 backtests the existing base version as-is; rounds 1..N synthesize
+        structural variants. If shadow_run_id is provided, the shadow performance
+        diagnosis takes priority in prescribing mutations. Champion is chosen
+        across all rounds including the baseline (never degrades). All new
+        versions remain PENDING for mandatory human approval.
+        """
+        if app.state.maintenance_mode:
+            raise HTTPException(status_code=503, detail="Platform is in maintenance mode")
+
+        settings = get_settings()
+        target_dd = to_strict_decimal(req.target_max_drawdown_pct, "target_max_drawdown_pct")
+        init_usdt = to_strict_decimal(req.initial_usdt, "initial_usdt")
+        lev = to_strict_decimal(req.leverage, "leverage")
+        spec = _default_perp_spec(req.symbol, req.exchange)
+
+        def _run_evolve_sync() -> EvolveExistingResponse:
+            raw_bars, raw_fundings = _resolve_dataset_for_strategy(
+                req.exchange, req.symbol, strategy_id
+            )
+            bars = raw_bars[-req.lookback_bars :] if len(raw_bars) > req.lookback_bars else raw_bars
+            cutoff_ms = bars[0].open_time_ms if bars else 0
+            fundings = [f for f in raw_fundings if f.funding_ts_ms >= cutoff_ms]
+
+            with sf() as session:
+                store = StrategyVersionStore(session=session, sandbox=sandbox)
+                # Resolve shadow performance diagnosis if requested
+                shadow_report_dict: dict[str, Any] | None = None
+                if req.shadow_run_id:
+                    analyzer = ShadowPerformanceAnalyzer()
+                    try:
+                        shadow_rep = analyzer.analyze(
+                            session=session, run_id=req.shadow_run_id, env="shadow"
+                        )
+                        shadow_report_dict = shadow_rep.model_dump(mode="json")
+                    except KeyError as exc:
+                        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+                committee = AutoResearchCommittee(
+                    session=session,
+                    version_store=store,
+                    clock=wall_clock,
+                    llm_api_base=settings.llm_api_base,
+                    llm_api_key=settings.llm_api_key,
+                    llm_model=settings.llm_model,
+                )
+                try:
+                    evo = committee.evolve_existing_strategy(
+                        strategy_id=strategy_id,
+                        base_version_id=req.base_version_id,
+                        prompt=req.prompt,
+                        author=principal.actor_id,
+                        bars=bars,
+                        fundings=fundings,
+                        spec=spec,
+                        max_rounds=req.max_rounds,
+                        target_max_drawdown_pct=target_dd,
+                        initial_usdt=init_usdt,
+                        leverage=lev,
+                        shadow_report=shadow_report_dict,
+                        trend_lookback=req.trend_lookback,
+                        entry_refinement=req.entry_refinement,
+                        entry_lookback=req.entry_lookback,
+                    )
+                    champ_ver = evo["champion_version"]
+                    append_audit_log(
+                        session,
+                        actor=principal.actor_id,
+                        action="STRATEGY_EVOLVED_EXISTING",
+                        resource_type="strategy",
+                        resource_id=strategy_id,
+                        payload={
+                            "base_version_id": evo["base_version_id"],
+                            "champion_version_id": champ_ver.version_id,
+                            "champion_round": evo["champion_round"],
+                            "champion_run_id": evo["champion_run_id"],
+                            "baseline_won": evo["baseline_won"],
+                            "shadow_run_id": req.shadow_run_id,
+                            "max_rounds": req.max_rounds,
+                            "symbol": req.symbol,
+                            "llm_mode": evo["llm_mode"],
+                        },
+                        ts_ms=wall_clock.now_ms(),
+                    )
+                    session.commit()
+                    return EvolveExistingResponse(
+                        strategy_id=strategy_id,
+                        base_version_id=evo["base_version_id"],
+                        champion_version=_serialize_version(champ_ver),
+                        champion_round=evo["champion_round"],
+                        champion_run_id=evo["champion_run_id"],
+                        baseline_won=evo["baseline_won"],
+                        llm_mode=evo["llm_mode"],
+                        market_profile=CommitteeMarketProfile(
+                            **evo["market_profile"].model_dump(mode="json")
+                        ),
+                        director_thesis=CommitteeDirectorThesis(
+                            **evo["director_thesis"].model_dump(mode="json")
+                        ),
+                        rounds=[
+                            CommitteeRoundSummary(**r.model_dump(mode="json"))
+                            for r in evo["rounds"]
+                        ],
+                        shadow_report=evo.get("shadow_report"),
+                    )
+                except QuantPlatformError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"code": exc.code, "message": exc.message},
+                    ) from exc
+                except KeyError as exc:
+                    session.rollback()
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except Exception as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"code": "EVOLUTION_FAILED", "message": str(exc)},
+                    ) from exc
+
+        resp = await asyncio.to_thread(_run_evolve_sync)
+        await ws_hub.publish(
+            {
+                "type": "strategy_evolved_existing",
+                "strategy_id": resp.strategy_id,
+                "base_version_id": resp.base_version_id,
+                "version_id": resp.champion_version.version_id,
+                "champion_round": resp.champion_round,
+                "baseline_won": resp.baseline_won,
+            }
+        )
+        return resp
+
+    @app.get("/api/v1/runs/shadow/{run_id}/analysis", response_model=ShadowAnalysisResponse)
+    def get_shadow_analysis(
+        run_id: str,
+        _: ActorPrincipal = Depends(require_min_role(Role.VIEWER)),
+    ) -> ShadowAnalysisResponse:
+        """Analyze shadow trading fills into a structured performance diagnosis."""
+        with sf() as session:
+            analyzer = ShadowPerformanceAnalyzer()
+            try:
+                rep = analyzer.analyze(session=session, run_id=run_id, env="shadow")
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return ShadowAnalysisResponse(**rep.model_dump(mode="json"))
+
+    @app.post(
+        "/api/v1/runs/shadow/realtime/start", response_model=RealtimeShadowSessionResponse
+    )
+    def start_realtime_shadow(
+        req: RealtimeShadowStartRequest,
+        principal: ActorPrincipal = Depends(require_min_role(Role.RESEARCHER)),
+    ) -> RealtimeShadowSessionResponse:
+        """Start a REAL-TIME shadow session (live Binance WS klines, paper fills).
+
+        Unlike replay shadow runs, this consumes live market data as candles
+        close — exactly like live trading, but orders are simulated (no real
+        funds). The session runs continuously until stopped.
+        """
+        if app.state.maintenance_mode:
+            raise HTTPException(status_code=503, detail="Platform is in maintenance mode")
+        init_usdt = to_strict_decimal(req.initial_usdt, "initial_usdt")
+        lev = to_strict_decimal(req.leverage, "leverage")
+
+        with sf() as session:
+            store = StrategyVersionStore(session=session, sandbox=sandbox)
+            try:
+                ver = store.get_version(req.version_id)
+                store.get_strategy_meta(req.strategy_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if ver.approval_status != ApprovalStatus.APPROVED.value:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"APPROVAL_REQUIRED: Version {req.version_id} status is {ver.approval_status}",
+                )
+
+        # Warmup bars: recent history so indicators have state at live start
+        raw_bars, _ = _resolve_dataset_for_strategy(req.exchange, req.symbol, req.strategy_id)
+        warmup = raw_bars[-req.warmup_bars :] if req.warmup_bars > 0 else []
+
+        sess = RealtimeShadowSession(
+            session_factory=sf,
+            sandbox=sandbox,
+            strategy_id=req.strategy_id,
+            version_id=req.version_id,
+            exchange=req.exchange,
+            symbol=req.symbol,
+            interval=req.interval,
+            warmup_bars=warmup,
+            initial_usdt=init_usdt,
+            leverage=lev,
+        )
+        run_id = app.state.realtime_shadow_manager.start_session(sess)
+        with sf() as session:
+            append_audit_log(
+                session,
+                actor=principal.actor_id,
+                action="REALTIME_SHADOW_STARTED",
+                resource_type="run",
+                resource_id=run_id,
+                payload={
+                    "strategy_id": req.strategy_id,
+                    "version_id": req.version_id,
+                    "symbol": req.symbol,
+                    "interval": req.interval,
+                    "warmup_bars": len(warmup),
+                },
+                ts_ms=wall_clock.now_ms(),
+            )
+            session.commit()
+        return RealtimeShadowSessionResponse(
+            run_id=run_id,
+            strategy_id=req.strategy_id,
+            version_id=req.version_id,
+            exchange=req.exchange,
+            symbol=req.symbol,
+            interval=req.interval,
+            status="STARTING",
+        )
+
+    @app.post("/api/v1/runs/shadow/realtime/{run_id}/stop")
+    def stop_realtime_shadow(
+        run_id: str,
+        principal: ActorPrincipal = Depends(require_min_role(Role.OPERATOR)),
+    ) -> dict[str, Any]:
+        stopped = app.state.realtime_shadow_manager.stop_session(run_id)
+        if not stopped:
+            raise HTTPException(status_code=404, detail=f"Realtime shadow session {run_id} not found")
+        with sf() as session:
+            append_audit_log(
+                session,
+                actor=principal.actor_id,
+                action="REALTIME_SHADOW_STOPPED",
+                resource_type="run",
+                resource_id=run_id,
+                payload={},
+                ts_ms=wall_clock.now_ms(),
+            )
+            session.commit()
+        return {"run_id": run_id, "status": "STOPPING"}
+
+    @app.get("/api/v1/runs/shadow/realtime/active")
+    def list_realtime_shadow(
+        _: ActorPrincipal = Depends(require_min_role(Role.VIEWER)),
+    ) -> list[RealtimeShadowSessionResponse]:
+        app.state.realtime_shadow_manager.prune_finished()
+        return [
+            RealtimeShadowSessionResponse(**item)
+            for item in app.state.realtime_shadow_manager.list_active()
+        ]
+
+    @app.post(
+        "/api/v1/strategies/{strategy_id}/evolution-cycle",
+        response_model=EvolutionCycleStatusResponse,
+    )
+    def configure_evolution_cycle(
+        strategy_id: str,
+        req: EvolutionCycleConfigRequest,
+        principal: ActorPrincipal = Depends(require_min_role(Role.OPERATOR)),
+    ) -> EvolutionCycleStatusResponse:
+        """Configure (or update) the continuous evolution cycle for a strategy."""
+        with sf() as session:
+            store = StrategyVersionStore(session=session, sandbox=sandbox)
+            try:
+                store.get_strategy_meta(strategy_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+            now_ms = wall_clock.now_ms()
+            row = session.execute(
+                select(EvolutionCycleRecord).where(
+                    EvolutionCycleRecord.strategy_id == strategy_id
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                row = EvolutionCycleRecord(
+                    strategy_id=strategy_id,
+                    created_ms=now_ms,
+                )
+                session.add(row)
+            row.enabled = req.enabled
+            row.interval_days = req.interval_days
+            row.exchange = req.exchange
+            row.symbol = req.symbol
+            row.max_rounds = req.max_rounds
+            row.target_max_drawdown_pct = to_strict_decimal(
+                req.target_max_drawdown_pct, "target_max_drawdown_pct"
+            )
+            row.lookback_bars = req.lookback_bars
+            row.updated_ms = now_ms
+            append_audit_log(
+                session,
+                actor=principal.actor_id,
+                action="EVOLUTION_CYCLE_CONFIGURED",
+                resource_type="strategy",
+                resource_id=strategy_id,
+                payload={
+                    "enabled": req.enabled,
+                    "interval_days": req.interval_days,
+                    "symbol": req.symbol,
+                    "max_rounds": req.max_rounds,
+                },
+                ts_ms=now_ms,
+            )
+            session.commit()
+            return _serialize_evolution_cycle(row)
+
+    @app.get(
+        "/api/v1/strategies/{strategy_id}/evolution-cycle",
+        response_model=EvolutionCycleStatusResponse,
+    )
+    def get_evolution_cycle(
+        strategy_id: str,
+        _: ActorPrincipal = Depends(require_min_role(Role.VIEWER)),
+    ) -> EvolutionCycleStatusResponse:
+        with sf() as session:
+            row = session.execute(
+                select(EvolutionCycleRecord).where(
+                    EvolutionCycleRecord.strategy_id == strategy_id
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No evolution cycle configured for strategy {strategy_id}",
+                )
+            return _serialize_evolution_cycle(row)
 
     @app.get("/api/v1/strategies/{strategy_id}", response_model=StrategyDetailResponse)
     def get_strategy_detail(

@@ -28,6 +28,8 @@ import {
   RunLoadingState,
 } from "../../../components/quant/state-views";
 import { StrategyCodeAndVersionPanel } from "../../../components/strategy/code-diff-viewer";
+import { CommitteeEvolutionPanel } from "../../../components/strategy/committee-evolution-panel";
+import { EvolutionCyclePanel } from "../../../components/strategy/evolution-cycle-panel";
 import {
   LiveThreeStepWizardModal,
   QuickBacktestModal,
@@ -499,6 +501,29 @@ function StrategyDetailInner() {
           </IsolatedDangerZone>
         </div>
       </section>
+
+      {/* Multi-Agent Research Committee Closed-Loop Evolution Report (if generated via Committee) */}
+      <CommitteeEvolutionPanel
+        backtestGate={
+          selectedVersion.backtest_gate?.mode === "multi_agent_committee"
+            ? selectedVersion.backtest_gate
+            : detail.latest_version.backtest_gate
+        }
+        onSelectRoundVersion={(vid) => {
+          setSelectedVersionId(vid);
+          switchSection("code");
+        }}
+      />
+
+      {/* Continuous Evolution Loop: shadow -> analyze -> evolve -> repeat */}
+      <EvolutionCyclePanel
+        strategyId={strategyId}
+        latestVersionId={detail.latest_version.version_id}
+        latestShadowRunId={allRuns.find((r) => r.env === "shadow")?.run_id ?? null}
+        onEvolved={(vid) => {
+          setSelectedVersionId(vid);
+        }}
+      />
 
       {/* ===================================================================== */}
       {/* DEEP WORKSPACE ZONES: CONFIG · CODE · RUNS · LOGS                     */}

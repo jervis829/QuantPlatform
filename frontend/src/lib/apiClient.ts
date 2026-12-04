@@ -1,4 +1,12 @@
 import type {
+  CommitteeEvolutionRequest,
+  CommitteeEvolutionResponse,
+  EvolveExistingRequest,
+  EvolveExistingResponse,
+  EvolutionCycleConfigRequest,
+  EvolutionCycleStatusResponse,
+  RealtimeShadowSessionResponse,
+  RealtimeShadowStartRequest,
   GlobalSearchResponse,
   HealthResponse,
   KillSwitchPreviewResponse,
@@ -22,6 +30,7 @@ import type {
   RunSummaryItem,
   SensitivityRequest,
   SensitivityResponse,
+  ShadowAnalysisResponse,
   StrategyApprovalRequest,
   StrategyDetailResponse,
   StrategyParamUpdateRequest,
@@ -155,6 +164,72 @@ export const quantApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  evolveStrategyCommittee: (apiKey: string, body: CommitteeEvolutionRequest) =>
+    requestJson<CommitteeEvolutionResponse>(
+      "/api/v1/strategies/evolve-committee",
+      apiKey,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  evolveExistingStrategy: (
+    apiKey: string,
+    strategyId: string,
+    body: EvolveExistingRequest
+  ) =>
+    requestJson<EvolveExistingResponse>(
+      `/api/v1/strategies/${encodeURIComponent(strategyId)}/evolve`,
+      apiKey,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  getShadowAnalysis: (apiKey: string, runId: string) =>
+    requestJson<ShadowAnalysisResponse>(
+      `/api/v1/runs/shadow/${encodeURIComponent(runId)}/analysis`,
+      apiKey
+    ),
+
+  getEvolutionCycle: (apiKey: string, strategyId: string) =>
+    requestJson<EvolutionCycleStatusResponse>(
+      `/api/v1/strategies/${encodeURIComponent(strategyId)}/evolution-cycle`,
+      apiKey
+    ),
+
+  configureEvolutionCycle: (
+    apiKey: string,
+    strategyId: string,
+    body: EvolutionCycleConfigRequest
+  ) =>
+    requestJson<EvolutionCycleStatusResponse>(
+      `/api/v1/strategies/${encodeURIComponent(strategyId)}/evolution-cycle`,
+      apiKey,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+
+  startRealtimeShadow: (apiKey: string, body: RealtimeShadowStartRequest) =>
+    requestJson<RealtimeShadowSessionResponse>("/api/v1/runs/shadow/realtime/start", apiKey, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  stopRealtimeShadow: (apiKey: string, runId: string) =>
+    requestJson<{ run_id: string; status: string }>(
+      `/api/v1/runs/shadow/realtime/${encodeURIComponent(runId)}/stop`,
+      apiKey,
+      { method: "POST" }
+    ),
+
+  listRealtimeShadow: (apiKey: string) =>
+    requestJson<RealtimeShadowSessionResponse[]>("/api/v1/runs/shadow/realtime/active", apiKey),
 
   updateStrategyParams: (
     apiKey: string,
